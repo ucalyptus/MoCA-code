@@ -1,0 +1,1102 @@
+MoCA: Mixture-of-Components Attention for Scalable Compositional 3D Generation
+Zhiqi Li  ,1,2  Wenhuan Li3  Tengfei Wang3,†  Zhenwei Wang3  Junta Wu3  Haoyuan Wang3
+Yunhan Yang3  Zehuan Huang3  Yang Li3  Chunchao Guo3,†  Peidong Liu2
+1Zhejiang University  2Westlake University  3Tencent Hunyuan
+Work done during an internship at Tencent Hunyuan;  †Corresponding Author.
+Abstract
+Compositionality is critical for 3D object and scene generation, but existing part-aware 3D generation methods suffer from poor scalability due to quadratic global attention costs when increasing the number of components. In this work, we present MoCA, a compositional 3D generative model with two key designs: 1) importance-based component routing that selects top-k relevant components for sparse global attention, and 2) unimportant components compression that preserve contextual priors of unselected components while reducing computational complexity of global attention. With these designs, MoCA enables efficient, fine-grained compositional 3D asset creation with scalable number of components. Extensive experiments show MoCA outperforms baselines on both compositional object and scene generation tasks. Project page: https://lizhiqi49.github.io/MoCA.
+
+[Uncaptioned image]
+Figure 1:MoCA enables scalable compositional 3D generation with up to 32 components per 3D assets. It can generate part-level 3D object with fine-grained composition, and instance-level 3D scenes with complex layout.
+1Introduction
+Compositionality is a a fundamental concept in 3D art design and assets creation pipeline. It describes how complex 3D assets are formed by combining simpler and semantically coherent components, such as objects composed of simple parts and scenes composed of individual objects. These component-aware representations enable the reuse of components, targeted editing, animation, and the modeling of physically plausible interactions, all of which are essential for applications ranging from virtual production and game asset creation to robotics and computer-aided design.
+
+Recently, 3D diffusion transformer (DiT) models (Zhang et al., 2024; Li et al., 2025a; Zhao et al., 2025; Xiang et al., 2024) have dramatically improved the generation quality of an individual object. However, these models commonly treat an object or scene as a monolithic entity, which limits controllability over the generated content and makes many downstream tasks (e.g., component-level editing, materials customization for each component) challenging or even unachievable. Recent works (Huang et al., 2025; Lin et al., 2025) explore compositional 3D generation by extending pre-trained 3D shape generators (Li et al., 2025a; Hunyuan3D et al., 2025; Xiang et al., 2024) to jointly generate multiple components (either parts or instances).
+
+While these works demonstrate that structured latent spaces enable the generation of a few semantically coherent parts and multi-object scenes, they suffer from two critical limitations when scaling up the number of components: 1) Salability of global attention across components. To model cross-component dependencies, previous models for multi-component generation often leverage global attention modules over all component tokens by concatenating their token sets. In this naive design,
+N
+ components (each represented by
+L
+ latent tokens) result in a global attention over
+N
+×
+L
+ tokens with quadratic computational cost
+O
+​
+(
+N
+2
+​
+L
+2
+)
+. As
+N
+ grows (e.g.a complex scene, fine-grained decompositions of an object), this cost quickly becomes computationally prohibitive. 2) Uniform attention wastes capacity. Not all components exhibit strong interactions with one another. For example, modeling a character's hand typically only requires detailed information from the wrist and forearm, while modeling the position of a chair primarily correlates with the nearby table. Blindly enabling every token to attend to all others allocates computational resources and memory to numerous low-value interactions, leading to inefficiency and constraining model scale.
+
+To address these problems, we propose MoCA, a native compositional 3D generative model equipped with a novel Mixture-of-Components Attention mechanism, designed for efficient, scalable, and accurate compositional modeling of 3D objects and scenes. MoCA is built upon two key designs:
+
+• Importance-based component routing. Inspired by the practices of MoE (Mixture-of-Experts) models (Fei et al., 2024; Dai et al., 2024; Jiang et al., 2024), we introduce a lightweight router module within the global block. For a given component, the router estimates the importance of other components relative to it, and then selects the top-
+k
+ important components for sparse global attention. This design is based on the hypothesis that a given component only requires detailed information from a small subset of other components.
+• Compression of distant components. Unlike previous methods, for the components not selected by the router, we also compress them in compact tokens for global attention rather than discarding them. This preserves coarse-grained context (e.g., spatial priors, presence/absence cues) while dramatically reducing the number of key/value tokens in attention computations.
+The combination of the these two designs yields a context length of
+L
+g
+​
+l
+​
+o
+​
+b
+​
+a
+​
+l
+=
+L
++
+k
+​
+L
++
+(
+N
+−
+k
+−
+1
+)
+​
+L
+σ
+ in our global attention layers, where
+σ
+ is the compression ratio of unimportant components. With typical settings where
+k
+≪
+N
+ and
+σ
+≫
+1
+, the context length is much smaller than the naive global attention used in prior works (Huang et al., 2025; Lin et al., 2025), enabling efficient yet powerful compositional 3D generation.
+
+We evaluate MoCA across both object-level and scene-level 3D generation tasks. For object-level generation, MoCA generates a 3D object from a single image with automatically decomposed 3D parts. For scene-level generation, it produces instance-composed 3D scenes conditioned on scene images, using per-instance masks as auxiliary conditions. Extensive qualitative and quantitative experiments demonstrate that MoCA outperforms prior works by a clear margin, with particularly notable improvements in fine-grained component generation.
+
+2Related Works
+3D Latent Diffusion Models. Recent approaches that extend latent diffusion models (LDMs) to native 3D shape generation can be broadly categorized into two paradigms: vecset-based methods and sparse voxel-based methods. Vecset-based methods leverage a compact latent representation introduced by 3DShape2VecSet (Zhang et al., 2023). Subsequent studies (Zhang et al., 2024; Li et al., 2024; Wu et al., 2024; Li et al., 2025a; Zhao et al., 2025) have advanced this paradigm to generate 3D shapes with high-resolution details, demonstrating its scalability and representational capacity. In contrast, Trellis (Xiang et al., 2024) proposes a structured latent space grounded in sparse voxels. Follow-up work (Ye et al., 2025; He et al., 2025; Wu et al., 2025; Li et al., 2025b) shows that such sparse voxel-based latent spaces excel at capturing fine-grained geometric details. Both vecset and sparse voxel-based representation produce implicit occupancy or SDF fields rather than explicit 3D meshes, hence they require an iso-surface extraction step, such as Marching Cubes (Lorensen & Cline, 1998), to obtain triangular meshes.
+
+Refer to caption
+Figure 2: Overview of MoCA. Our DiT model starts with packing each component's latents using several learnable queries through a cross-attention layer. Random ID embeddings are applied to distinguish different components. Then, each component's full latents and compressed version are fed into our DiT model, which is comprised with interleaved local attention blocks and our proposed Mixture-of-Components Attention blocks. Finally, the clean latents of all components are separately decoded to the global space by a frozen shape decoder to form the final 3D asset.
+Part-Aware 3D Object Generation. While 3D generative models have demonstrated remarkable capabilities in producing high-quality 3D objects (Hong et al., 2024; Wang et al., 2023; Tang et al., 2024; Wang et al., 2024b), a significant challenge lies in generating part-aware 3D objects with separate components, which are necessary downstream tasks like 3D editing. Early methods (Liu et al., 2024b; Chen et al., 2024a) leveraged pretrained 2D priors (Kirillov et al., 2023; Liu et al., 2023) to generate multi-view images with part segmentation and then reconstruct them to 3D. Another line of work (Yang et al., 2025) decomposes the generation process into 3D segmentation followed by 3D part completion, but the generated parts are often difficult to assemble seamlessly. More recent works (Lin et al., 2025; Tang et al., 2025; Chen et al., 2025; Yan et al., 2025) train 3D shape generation models on preprocessed 3D part datasets, achieving higher-quality geometry in part-aware generation. They typically denoise token sequences of
+N
+ parts concurrently, using global attention to model their inter-part composability. However, as
+N
+ grows, the quadratic increase in computational cost makes these frameworks difficult to scale. To address this limitation, we introduce a scalable solution that efficiently generates objects with more parts while significantly reducing computational overhead.
+
+Compositional 3D Scene Generation. 3D scene generation plays a significant role in gaming and simulation, but is challenging because it requires modeling the geometry of individual objects and the complex spatial relationships between them (Chu et al., 2023; Lin & Mu, 2024; Han et al., 2024; Tencent, 2025; Yu et al., 2024). Among these, multi-instance 3D scene generation (Ardelean et al., 2024; Yao et al., 2025; Ni et al., 2025; Meng et al., 2025; Zhou et al., 2024; Lin et al., 2024) has become a promising direction, focusing on the creation of multiple independent and well-arranged objects. Some methods (Chen et al., 2024b; Ardelean et al., 2024; Yao et al., 2025) generate each object in a scene sequentially and then optimize their layout to compose the scene. However, this multi-stage approach is lengthy and inefficient. Recent methods (Huang et al., 2025), adopted an end-to-end paradigm, which generates all 3D objects simultaneously and employs global attention in diffusion transformers to model spatial relationships. However, these approaches are constrained in the number of instances they can effectively handle, typically fewer than 20. This limitation motivates our work, which focuses on enhancing the scalability of such pipelines with an efficient attention mechanism.
+
+3MoCA
+3.1Preliminary: Vecset Diffusion Models for 3D Shape Generation
+Vecset diffusion models (Zhang et al., 2024; Zhao et al., 2025; Li et al., 2025a) are a class of latent diffusion models trained to generate a set of unordered vectors (vecset) which implicitly encapsulate a 3D shape. The vecset VAE (Zhang et al., 2023) consists of several key steps:
+
+• Surface Sampling: Dense points
+P
+d
+∈
+ℝ
+N
+d
+×
+3
+ are sampled on the shape surface uniformly or from sharp edge region. Then, sparse points
+P
+s
+∈
+ℝ
+N
+s
+×
+3
+ are obtained by downsampling
+P
+d
+ using farthest point sampling (FPS).
+• Encoding: The sparse points
+P
+s
+ firstly aggregates features from
+P
+d
+ through a cross-attention layer, then go through a sequence of self-attention layers to obtain the latents
+𝐳
+∈
+ℝ
+N
+s
+×
+D
+:
+𝐳
+=
+𝚂𝚎𝚕𝚏𝙰𝚝𝚝𝚗
+​
+(
+𝙲𝚛𝚘𝚜𝚜𝙰𝚝𝚝𝚗
+​
+(
+P
+s
+,
+P
+d
+,
+P
+d
+)
+)
+.
+(1)
+• Decoding: The decoder is of symmetric architecture as encoder. The latents
+z
+ firstly go through several self-attention layers to form a implicit field, from where the occupancy or SDF values at any spatial point
+p
+∈
+ℝ
+3
+ can be queried through a cross-attention layer:
+h
+=
+𝚂𝚎𝚕𝚏𝙰𝚝𝚝𝚗
+​
+(
+𝐳
+)
+,
+o
+^
+=
+𝙲𝚛𝚘𝚜𝚜𝙰𝚝𝚝𝚗
+​
+(
+p
+,
+h
+,
+h
+)
+.
+(2)
+• Surface Extraction: The explicit surface of shape can be extracted using classic iso-surface extraction methods, e.g., Marching Cubes (Lorensen & Cline, 1998).
+3.2Model Architecture
+As illustrated in Figure 2, the core of MoCA 's architecture is a compositional diffusion transformer (DiT) (Peebles & Xie, 2023) with interleaved local and global attention blocks. Specifically, conditioned on an input image
+ℐ
+ of an object or scene, our DiT model jointly generates clean vecset latents
+𝒵
+=
+{
+𝐳
+i
+}
+i
+=
+1
+N
+∈
+ℝ
+N
+×
+L
+×
+D
+. These latents are then decoded into individual 3D components using a frozen vecset decoder:
+𝐜
+i
+=
+𝒟
+​
+(
+𝐳
+i
+)
+. By integrating all components, we can obtain the target 3D asset.
+
+To enable the computation of our proposed Mixture-of-Components (MoC) attention within global blocks, we append several learnable tokens to the noisy latents of each component. These tokens act as queries that compress the vecset features through a cross-attention layer, as described in Section 3.2.1. Within each local block (Section 3.2.2), both the vecset tokens and their compressed representations are updated. In the global blocks, MoC attention facilitates inter-component communication: each component attends to the full-token features of relatively important components and the compressed features of less important ones (Section 3.2.3)
+
+3.2.1Learnable Tokens and Component Compression
+Learnable Query Tokens.
+Unlike images or videos, which can be efficiently compressed using convolutions or pooling, the unstructured and unordered nature of vecset latents makes them suitable only for compression via attention-based query operations. To this end, we append
+N
+p
+=
+L
+σ
+ learnable tokens
+𝐩
+∈
+ℝ
+N
+p
+×
+D
+ to the noisy latents of each component. To further support the computation of inter-component importance (introduced in Section 3.2.3), we also append an additional learnable token
+𝐩
+¯
+∈
+ℝ
+1
+×
+D
+, which aggregates the features of each component into a single token. This token serves as an anchor for its corresponding component.
+
+Cross-Attention Packing.
+Before feeding tokens into the DiT model, we employ a cross-attention layer to obtain compressed representations for each component:
+
+𝐩
+i
+=
+𝙲𝚛𝚘𝚜𝚜𝙰𝚝𝚝𝚗
+​
+(
+𝐩
+,
+𝐳
+i
+,
+𝐳
+i
+)
+,
+𝐩
+¯
+i
+=
+𝙲𝚛𝚘𝚜𝚜𝙰𝚝𝚝𝚗
+​
+(
+𝐩
+¯
+,
+𝐳
+i
+,
+𝐳
+i
+)
+,
+(3)
+where
+𝐩
+i
+ and
+𝐩
+¯
+i
+ denote the compressed tokens and anchor token of the
+i
+-th component, respectively. For clarity, we omit the diffusion timestep
+t
+ in the notation.
+
+All Input Tokens.
+The final input tokens for the
+i
+-th component are formed by concatenating its noisy vecset tokens
+𝐳
+i
+, the compressed tokens
+𝐩
+i
+, and its anchor token
+𝐩
+¯
+i
+:
+𝐱
+i
+=
+𝙲𝚘𝚗𝚌𝚊𝚝
+​
+(
+𝐳
+i
+;
+𝐩
+i
+;
+𝐩
+¯
+i
+)
+. To distinguish different components, we further add random ID embeddings to all input tokens.
+
+3.2.2Local Block: Local Feature Updating
+In each local block, all input tokens update their features within a local scope. To preserve the original shape modeling capacity of the pretrained prior, the vecset tokens
+𝐳
+i
+ are restricted to self-attention only, remaining blind to the newly appended tokens. For the compressed tokens
+𝐩
+i
+, we allow attention over both the vecset tokens and other compressed tokens. This design enables them to refine their features by aggregating information from the vecset tokens while maintaining coherence with the other compressed tokens. Finally, the single anchor token
+𝐩
+¯
+i
+, as the highest-level abstraction of a component's features, is granted access to all tokens in
+𝐱
+i
+. This feature updating strategy results in a partially blocked causal attention mask.
+
+3.2.3Global Block: Mixture-of-Components Attention
+During the global blocks, we perform Mixture-of-Components (MoC) attention to enable inter-component communication. Here, we focus on how a specific component
+𝐜
+i
+ attends to other components and computes global attention. The forward stream of
+𝐜
+i
+ is illustrated in Figure 3. This procedure is permutation-invariant across all components.
+
+Inspired by Mixture-of-Experts (MoE) models (Fei et al., 2024; Dai et al., 2024; Jiang et al., 2024), where router modules determine which top-
+k
+ experts are selected for each token, we introduce a router module to estimate the relative importance of all other components with respect to
+𝐜
+i
+. Based on these importance scores, the router decides whether each component should be attended through its full-token representation or through its compressed version.
+
+Importance Computation Through Component-Level Attention.
+The importance of a component quantifies how much attention component
+𝐜
+i
+ should allocate to it. Naturally, this can be computed in a component-level attention-like manner.
+
+Refer to caption
+Figure 3:Illustration of Mixture-of-Components Attention. The calculation stream for component
+𝐜
+i
+ is highlighted. This procedure is permutation-invariant across all components.
+Specifically, to compute the importance of component
+𝐜
+j
+ with respect to
+𝐜
+i
+, we project the anchor token of
+𝐜
+i
+ into a query vector
+Q
+¯
+i
+=
+𝚀𝚞𝚎𝚛𝚢
+​
+(
+𝐩
+¯
+i
+)
+, and the anchor token of
+𝐜
+j
+ into a key vector
+K
+¯
+j
+=
+𝙺𝚎𝚢
+​
+(
+𝐩
+¯
+j
+)
+, using two separate linear projection layers. The importance score is then given by:
+
+o
+i
+,
+j
+=
+𝚂𝚒𝚐𝚖𝚘𝚒𝚍
+​
+(
+Q
+¯
+i
+​
+K
+¯
+j
+T
+d
+K
+¯
+)
+,
+(4)
+where
+d
+K
+¯
+ denotes the dimensionality of the projected key vectors. Instead of the conventional
+𝚂𝚘𝚏𝚝𝚖𝚊𝚡
+​
+(
+⋅
+)
+, we adopt
+𝚂𝚒𝚐𝚖𝚘𝚒𝚍
+​
+(
+⋅
+)
+ as the activation function, which helps avoid indistinguishable logits when
+N
+ is large, following a similar design choice to DeepSeek-V3 (Liu et al., 2024a).
+
+Routing Based on Importance.
+After computing all importance scores
+{
+o
+i
+,
+j
+}
+j
+≠
+i
+, we select the top-
+k
+ most important components relative to
+𝐜
+i
+. Let
+𝐫
+i
+,
+j
+ denote the tokens of component
+𝐜
+j
+ attended by
+𝐜
+i
+. Formally,
+
+𝐫
+i
+,
+j
+=
+{
+𝐳
+j
+,
+if
+​
+o
+i
+,
+j
+∈
+𝚃𝚘𝚙𝙺
+​
+(
+{
+o
+i
+,
+j
+}
+j
+≠
+i
+)
+,
+𝐩
+j
+,
+otherwise
+.
+(5)
+In other words,
+𝐜
+i
+ attends to the full vecset tokens
+𝐳
+j
+ for the top-
+k
+ important components, while attending only to the compressed tokens
+𝐩
+j
+ for the remaining ones.
+
+Mixture-of-Components Attention.
+The context tokens that
+𝐜
+i
+ attends to in the global block are formed by concatenating its own vecset tokens
+𝐳
+i
+ with the routed tokens from all other components. To further modulate the contributions of different components, we apply the predicted importance scores as gating factors to the key vectors of their corresponding routed tokens during attention computation. Formally, the query, key and value for
+𝐜
+i
+ in this MoC attention are defined as:
+
+𝒬
+i
+=
+𝚀𝚞𝚎𝚛𝚢
+​
+(
+𝐱
+i
+)
+,
+(6)
+𝒦
+i
+=
+𝙲𝚘𝚗𝚌𝚊𝚝
+​
+(
+𝙺𝚎𝚢
+​
+(
+𝐳
+i
+)
+;
+o
+i
+,
+1
+⋅
+𝙺𝚎𝚢
+​
+(
+𝐫
+i
+,
+1
+)
+;
+…
+;
+o
+i
+,
+N
+⋅
+𝙺𝚎𝚢
+​
+(
+𝐫
+i
+,
+N
+)
+)
+,
+(7)
+𝒱
+i
+=
+𝙲𝚘𝚗𝚌𝚊𝚝
+​
+(
+𝚅𝚊𝚕𝚞𝚎
+​
+(
+𝐳
+i
+)
+;
+𝚅𝚊𝚕𝚞𝚎
+​
+(
+𝐫
+i
+,
+1
+)
+;
+…
+;
+𝚅𝚊𝚕𝚞𝚎
+​
+(
+𝐫
+i
+,
+N
+)
+)
+.
+(8)
+By multiplying the predicted importance scores with the corresponding key vectors, the attention allocated to each component is reweighted at the component level, allowing the router layers to be trained end-to-end via backpropagation.
+
+Multi-Head Routing.
+To capture diverse inter-component dependencies and enhance the model's representational capacity, the routing procedure is applied independently across different heads of the multi-head attention.
+
+Refer to caption
+Figure 4: Qualitative comparison for part-composed object generation. PartPacker can not control the number of generated parts and tends to generate coarse-grained decomposition. PartCrafter suffers from poor surface quality and large-area floaters on complex composition. We run PartCrafter with the same part number configuration as ours.
+3.3Training
+3.3.1Load Balance Consideration
+The load imbalance issue in MoE researches refers to the model always selects only a few experts, preventing other experts from sufficient training (Shazeer et al., 2017; Dai et al., 2024). In our case, the risk of load imbalance also exists when routing the components by always deterministically pick the top-
+k
+ important ones. It would cause two notable defects. First, one component will overly rely on several specific components but overlook others, thus preventing the model from learning diverse inter-component dependencies and constraining the model's representation capacity. Second, if some unimportant components were unexpectedly assigned as important in the early stage of training, the model would refuel those unimportant components and push itself towards suboptimal.
+
+A common practice in the field of MoE to address the imbalance issue is adding a load-balancing auxiliary loss (Shazeer et al., 2017; Lepikhin et al., 2020; Fedus et al., 2022) that encourages the router to use experts more evenly. However, the strength of this auxiliary loss is hard to be determined and introduce undesired gradients (Wang et al., 2024a). Here, we propose a simple-but-effect auxiliary-loss-free solution to ensure load balance of component routing. In particular, we choose the indices of the
+k
+ full-information components for
+𝐜
+i
+ by sampling from a probabilistic distribution constructed by normalizing the importance logits
+{
+o
+i
+,
+j
+}
+j
+≠
+i
+. This stochastic routing encourages exploration and mitigates collapse onto a few components, and the predicted importance scores are accordingly corrected in the training process. At test time we revert to deterministic routing for stable inference.
+
+3.3.2Training Objective
+MoCA is trained with rectified flow matching objective (Esser et al., 2024; Liu et al., 2022). Denoting the clean vecset latents of all components as
+𝒵
+0
+=
+{
+𝐳
+i
+0
+}
+i
+=
+1
+N
+∈
+ℝ
+N
+×
+L
+×
+D
+, for each training step, we perturb them with Gaussian noise
+ϵ
+∼
+𝒩
+​
+(
+0
+,
+𝐈
+)
+ towards a shared noise level
+t
+∼
+𝒰
+​
+(
+0
+,
+1
+)
+ along a linear trajectory:
+𝒵
+t
+=
+(
+1
+−
+t
+)
+​
+𝒵
+0
++
+t
+​
+ϵ
+. With
+𝒵
+t
+ as input, the model is trained to predict the velocity term
+ϵ
+−
+𝒵
+0
+ conditioning on the noise level
+t
+ and conditioning image
+ℐ
+ by minimizing the below objective:
+
+ℒ
+=
+𝔼
+𝒵
+,
+ϵ
+,
+t
+​
+[
+‖
+(
+ϵ
+−
+𝒵
+0
+)
+−
+𝐯
+θ
+​
+(
+𝒵
+t
+,
+t
+,
+ℐ
+)
+‖
+2
+]
+,
+(9)
+where
+𝐯
+θ
+ is the predicted velocity. During training, we randomly drop the condition
+ℐ
+ with
+10
+%
+ chance for classifier-free guidance (Ho & Salimans, 2021).
+
+4Experiments
+4.1Implementation Details
+We alternately use self-attention and MoC attention across different layers in our DiT model. During global blocks,
+25
+%
+ components are selected as important for per sample, while the remaining unimportant components are compressed with ratio
+σ
+=
+8
+. The size of random ID embedding codebook is set to 50. For the details of dataset curation and training, please refer to Appendix A.2.
+
+4.2Part-Composed 3D Object Generation
+Method
+     PartObjaverse (Yang et al., 2024)    ABO (Collins et al., 2022)
+Self-IoU
+↓
+CD
+↓
+Fscore-0.1
+↑
+Fscore-0.05
+↑
+Self-IoU
+↓
+CD
+↓
+Fscore-0.1
+↑
+Fscore-0.05
+↑
+HoloPart    0.0142    0.1145    0.8340    0.6671    0.0139    0.1168    0.8523    0.6772
+PartPacker    0.0120    0.1105    0.8484    0.6510    0.0119    0.1094    0.8646    0.6801
+PartCrafter∗    0.0224    0.1195    0.8169    0.6236    0.0136    0.1124    0.8515    0.6759
+Ours    0.0125    0.1010    0.8708    0.6882    0.0116    0.1027    0.8755    0.6871
+
+
+Table 1:Quantitative results for part-composed object generation. We asses all the compared methods on PartObjaverse-Tiny dataset.
+Refer to caption
+Figure 5:Qualitative results on real-world images.
+Evaluation Protocol.
+We evaluate our model on PartObjaverse-Tiny (Yang et al., 2024) which comprises 200 objects from various categories, and randomly sampled 100 objects from ABO dataset (Collins et al., 2022). While we do not have the correspondence between generated and ground truth parts, we focus on assess the overall geometric quality of generated object. In particular, we compute Chamfer Distance (CD) and F-score on fused surface points of all parts. The F-score is computed at two different thresholds [0.1, 0.05] to capture both coarse- and fine-level geometric alignment. In addition, we utilize self-IoU (Intersection over Union) to assess the intersection between parts.
+
+Results.
+As shown in Figure 4, our model surpasses two compared native part-level object generation methods, PartPacker (Tang et al., 2025) and PartCrafter (Lin et al., 2025), with finer granularity and cleaner decomposition. As for the quantitative evaluation, we additionally compare to HoloPart (Yang et al., 2025). We utilize TripoSG (Li et al., 2025a) to generate the shape firstly, then obtain the 3D mask through SAMPart3D (Yang et al., 2024) for HoloPart. Especially, since PartCrafter is trained exclusively on front-view images, we evaluate it with all front-view renderings to preserve its performance, whereas all other methods all conditioned on random-view renderings. The results in Table 1 suggest that MoCA achieves superior inter-part independence and overall fidelity compared to all baselines.
+
+Generalization to Real Images
+We further evaluate our model conditioning on real images. Several visual results are shown in Figure 5, where we successfully generate clean part-level decomposition for real-world objects covering different categories. It demonstrates the potentials of our model in generating real-world 3D objects in part level.
+
+4.3Instance-Composed 3D Scene Generation
+Method    Self-IoU
+↓
+CD-Scene
+↓
+Fscore-Scene
+↑
+CD-Obj
+↓
+Fscore-Obj
+↑
+MIDI    0.0011    0.1548    0.8238    0.1442    0.7996
+PartCrafter    0.0036    0.1366    0.8379    -    -
+Ours    0.0006    0.1201    0.8637    0.1163    0.8380
+
+
+
+Table 2:Quantitative results for instance-composed scene generation. We asses all the compared methods on 3D-FRONT (Fu et al., 2021) dataset.
+Evaluation Protocol.
+We utilize the test split of 3D-FRONT (Fu et al., 2021) processed by MIDI (Huang et al., 2025) for evaluation. Besides of self-IoU, we compute both scene-level and instance-level CD and F-score (with threshold 0.1) against the ground truth meshes.
+
+Results.
+We compare our method with MIDI (Huang et al., 2025) and PartCrafter (Lin et al., 2025). The results in Table 2 demonstrate that our method outperforms both baselines at the scene and instance levels. As illustrated in Figure 7, our method consistently produces higher-quality geometry, with instances positioned more accurately according to the input image. In contrast, PartCrafter, which does not take instance masks as input, can generate duplicate or incorrectly placed instances. Furthermore, we provide qualitative examples of complex scene generation (with
+>
+16 instances) in Figure 6, highlighting the scalability of our model, whereas the baseline methods are limited to fewer than 8 instances per scene.
+
+Refer to caption
+Figure 6:Complex scene (
+>
+16 instances) generation. MoCA has the expertise to generate complex scene from a single image, which capacity previous scene generation methods do not possess.
+Refer to caption
+Figure 7:Qualitative comparison on the generation of simple scenes (
+<
+8 instances). The baseline methods suffer from broken surface frequently. Without the aids of instance masks, PartCrafter has the risk of confusing the identities of instances and generating overlapping objects.
+4.4Ablations
+We conduct ablations on Trellis-500K (Xiang et al., 2024) dataset with up to 16 parts for each object and the vecset length as 512. Then we evaluate the performance of different design choices on PartObjaverse-Tiny (Yang et al., 2024) dataset. We present the quantitative results in Table 3. For the qualitative cases please refer to Figure 8.
+
+Generation with Different Granularity.
+By specifying varied number of components, we can generate 3D assets with decomposition under different granularity, as shown in Figure 9.
+
+Necessity of routing to important components.
+To evaluate the benefits of including full features of predicted-important components during global attention, we remove the routing process in our model and make the global attention computed on only compressed component features. As shown in Table  3A, the generation quality degrades largely without the interaction with important components' full features.
+
+Necessity of compressed distant components.
+As shown in Table 3B, performance drops significantly without the coarse information from less important components. This indicates that each component benefits from global spatial context provided by the coarse layout of all other components, in addition to the full but local features of the most important ones.
+
+What if multiply the router logits to value?
+In our method, the importance scores are multiplied with the key vectors of the corresponding components, effectively serving as pre-weighting before the softmax operation during attention. We also experimented with multiplying the logits directly with the value vectors, which resulted in a substantial performance drop, as shown in Table 3C. This degradation is likely due to the post-softmax weighting causing the sum of attention weights to deviate from 1, introducing numerical instability in the QKV attention computation.
+
+Sigmoid vs. Softmax as router logits activation.
+As discussed before, using
+𝚂𝚘𝚏𝚝𝚖𝚊𝚡
+​
+(
+⋅
+)
+ as activation of router logits leads to very small gate values for the key vectors, which causes vanishing influence from other components, and largely degenerates the generation performance (Table 3D).
+
+Benefits of load balance consideration.
+Ensuring load balance prevents components from relying excessively on a few specific components and encourages more diverse routing during training. The performance improvement shown in Table 3E highlights the benefits of addressing load imbalance.
+
+Effects of multi-head routing.
+Analogous to multi-head attention, scaling our routing mechanism along the head dimension allows each token-level attention head to learn component-level dependencies independently. This strategy enhances the model's representational capacity, as reflected by the performance drop shown in Table 3F when it is removed.
+
+Configuration
+
+Routing to
+Important Components
+
+Compressed
+Distant Components
+
+Router Logits
+Multiplied to
+
+Router Logits
+Activation
+
+Load
+Balance
+
+Multi-Head
+Routing
+
+CD
+↓
+
+
+Fscore-0.1
+↑
+
+
+Fscore-0.05
+↑
+
+
+A
+     ✗    ✓    Key    Sigmoid    ✓    ✓    0.1969    0.6604    0.4750
+B
+     ✓    ✗    Key    Sigmoid    ✓    ✓    0.1523    0.7494    0.5465
+C
+     ✓    ✓    Value    Sigmoid    ✓    ✓    0.1519    0.7612    0.5531
+D
+     ✓    ✓    Key    Softmax    ✓    ✓    0.1451    0.7638    0.5539
+E
+     ✓    ✓    Key    Sigmoid    ✗    ✓    0.1361    0.7947    0.5975
+F
+     ✓    ✓    Key    Sigmoid    ✓    ✗    0.1212    0.8215    0.6178
+G (Full Model)    ✓    ✓    Key    Sigmoid    ✓    ✓    0.1180    0.8259    0.6233
+
+Table 3:Ablation Study for MoCA. We conduct training for all settings on Trellis-500K (Xiang et al., 2024) dataset, and evaluate on PartObjaverse (Yang et al., 2024).
+Refer to caption
+Figure 8: Qualitative results of ablations. The full model generates compositional 3D assets with best geometry quality and component decomposition.
+Refer to caption
+Figure 9: Qualitative results of varied decomposition granularity.
+5Conclusion
+In this work, we propose MoCA, a novel native compositional 3D generator featuring a tailored Mixture-of-Components (MoC) Attention mechanism for scalable training. MoCA is applicable to both part-composed object generation and instance-composed scene generation, consistently outperforming baseline methods across both tasks. Leveraging the efficiency of MoC attention, our model can be trained with up to 32 components per training sample—twice the capacity of previous methods—demonstrating a particular strength in modeling complex 3D assets and establishing a new frontier in native compositional 3D generation.
+
+Limitations and Future Works
+Following previous methods, we make the vecset VAE frozen. It could be a bottleneck when there are large number of components within an asset, since the volume of each component could be very small in the global space. We schedule to further finetune the VAE using component-level data for better reconstruction performance in the future works.
+
+Ethics Statement
+Our work proposes a scalable compositional 3D generation framework aiming to address the computation bottleneck that exists in the global attention blocks of previous methods, by developing a novel efficient and more interpretable Mixture-of-Components mechanism for global attention calculation. We do not anticipate any direct negative societal consequences from this research. However, as with many machine learning methods, potential downstream applications may raise ethical concerns. We encourage careful consideration and responsible use of our methods in applied settings. All data utilized for training are curated from a blend of public and professionally sources, followed by a rule-based filtering. The resulting dataset does not involve human subjects, personally identifiable information, or sensitive data.
+
+Reproducibility Statement
+The full model is scheduled to be released for community reproduction. For the stage that our model has not been released, we also have provided the elaborate experimental configurations including the hyperparameters of training, the detailed model architecture, the computation resources utilized, in the Appendix. With these materials, the independent researchers should be able to achieve a comparable performance according to using the open-source data.
+
+References
+Ardelean et al. (2024)
+Andreea Ardelean, Mert Özer, and Bernhard Egger.Gen3dsr: Generalizable 3d scene reconstruction via divide and conquer from a single view.arXiv preprint arXiv:2404.03421, 2024.
+Chen et al. (2024a)
+Minghao Chen, Roman Shapovalov, Iro Laina, Tom Monnier, Jianyuan Wang, David Novotny, and Andrea Vedaldi.Partgen: Part-level 3d generation and reconstruction with multi-view diffusion models.arXiv preprint arXiv:2412.18608, 2024a.
+Chen et al. (2025)
+Minghao Chen, Jianyuan Wang, Roman Shapovalov, Tom Monnier, Hyunyoung Jung, Dilin Wang, Rakesh Ranjan, Iro Laina, and Andrea Vedaldi.Autopartgen: Autogressive 3d part generation and discovery.arXiv preprint arXiv:2507.13346, 2025.
+Chen et al. (2024b)
+Yongwei Chen, Tengfei Wang, Tong Wu, Xingang Pan, Kui Jia, and Ziwei Liu.Comboverse: Compositional 3d assets creation using spatially-aware diffusion guidance.In European Conference on Computer Vision, 2024b.
+Chu et al. (2023)
+Tao Chu, Pan Zhang, Qiong Liu, and Jiaqi Wang.Buol: A bottom-up framework with occupancy-aware lifting for panoptic 3d scene reconstruction from a single image.In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, 2023.
+Collins et al. (2022)
+Jasmine Collins, Shubham Goel, Kenan Deng, Achleshwar Luthra, Leon Xu, Erhan Gundogdu, Xi Zhang, Tomas F Yago Vicente, Thomas Dideriksen, Himanshu Arora, et al.Abo: Dataset and benchmarks for real-world 3d object understanding.In Proceedings of the IEEE/CVF conference on computer vision and pattern recognition, 2022.
+Dai et al. (2024)
+Damai Dai, Chengqi Deng, Chenggang Zhao, RX Xu, Huazuo Gao, Deli Chen, Jiashi Li, Wangding Zeng, Xingkai Yu, Yu Wu, et al.Deepseekmoe: Towards ultimate expert specialization in mixture-of-experts language models.arXiv preprint arXiv:2401.06066, 2024.
+Esser et al. (2024)
+Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini, Yam Levi, Dominik Lorenz, Axel Sauer, Frederic Boesel, et al.Scaling rectified flow transformers for high-resolution image synthesis.In International Conference on Machine Learning (ICML), 2024.
+Fedus et al. (2022)
+William Fedus, Barret Zoph, and Noam Shazeer.Switch transformers: Scaling to trillion parameter models with simple and efficient sparsity.Journal of Machine Learning Research, 23(120):1–39, 2022.
+Fei et al. (2024)
+Zhengcong Fei, Mingyuan Fan, Changqian Yu, Debang Li, and Junshi Huang.Scaling diffusion transformers to 16 billion parameters.arXiv preprint arXiv:2407.11633, 2024.
+Fu et al. (2021)
+Huan Fu, Bowen Cai, Lin Gao, Ling-Xiao Zhang, Jiaming Wang, Cao Li, Qixun Zeng, Chengyue Sun, Rongfei Jia, Binqiang Zhao, et al.3d-front: 3d furnished rooms with layouts and semantics.In Proceedings of the IEEE/CVF International Conference on Computer Vision, pp. 10933–10942, 2021.
+Han et al. (2024)
+Haonan Han, Rui Yang, Huan Liao, Jiankai Xing, Zunnan Xu, Xiaoming Yu, Junwei Zha, Xiu Li, and Wanhua Li.Reparo: Compositional 3d assets generation with differentiable 3d layout alignment.arXiv preprint arXiv:2405.18525, 2024.
+He et al. (2025)
+Xianglong He, Zi-Xin Zou, Chia-Hao Chen, Yuan-Chen Guo, Ding Liang, Chun Yuan, Wanli Ouyang, Yan-Pei Cao, and Yangguang Li.Sparseflex: High-resolution and arbitrary-topology 3d shape modeling.arXiv preprint arXiv:2503.21732, 2025.
+Ho & Salimans (2021)
+Jonathan Ho and Tim Salimans.Classifier-free diffusion guidance.In NeurIPS 2021 Workshop on Deep Generative Models and Downstream Applications, 2021.
+Hong et al. (2024)
+Yicong Hong, Kai Zhang, Jiuxiang Gu, Sai Bi, Yang Zhou, Difan Liu, Feng Liu, Kalyan Sunkavalli, Trung Bui, and Hao Tan.Lrm: Large reconstruction model for single image to 3d.In International Conference on Learning Representations (ICLR), 2024.
+Hu et al. (2022)
+Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, Weizhu Chen, et al.Lora: Low-rank adaptation of large language models.ICLR, 1(2):3, 2022.
+Huang et al. (2025)
+Zehuan Huang, Yuan-Chen Guo, Xingqiao An, Yunhan Yang, Yangguang Li, Zi-Xin Zou, Ding Liang, Xihui Liu, Yan-Pei Cao, and Lu Sheng.Midi: Multi-instance diffusion for single image to 3d scene generation.In Proceedings of the Computer Vision and Pattern Recognition Conference, pp. 23646–23657, 2025.
+Hunyuan3D et al. (2025)
+Team Hunyuan3D, Shuhui Yang, Mingxin Yang, Yifei Feng, Xin Huang, Sheng Zhang, Zebin He, Di Luo, Haolin Liu, Yunfei Zhao, et al.Hunyuan3d 2.1: From images to high-fidelity 3d assets with production-ready pbr material.arXiv preprint arXiv:2506.15442, 2025.
+Jiang et al. (2024)
+Albert Q Jiang, Alexandre Sablayrolles, Antoine Roux, Arthur Mensch, Blanche Savary, Chris Bamford, Devendra Singh Chaplot, Diego de las Casas, Emma Bou Hanna, Florian Bressand, et al.Mixtral of experts.arXiv preprint arXiv:2401.04088, 2024.
+Kirillov et al. (2023)
+Alexander Kirillov, Eric Mintun, Nikhila Ravi, Hanzi Mao, Chloe Rolland, Laura Gustafson, Tete Xiao, Spencer Whitehead, Alexander C Berg, Wan-Yen Lo, et al.Segment anything.In Proceedings of the IEEE/CVF international conference on computer vision, 2023.
+Lepikhin et al. (2020)
+Dmitry Lepikhin, HyoukJoong Lee, Yuanzhong Xu, Dehao Chen, Orhan Firat, Yanping Huang, Maxim Krikun, Noam Shazeer, and Zhifeng Chen.Gshard: Scaling giant models with conditional computation and automatic sharding.arXiv preprint arXiv:2006.16668, 2020.
+Li et al. (2024)
+Weiyu Li, Jiarui Liu, Rui Chen, Yixun Liang, Xuelin Chen, Ping Tan, and Xiaoxiao Long.Craftsman: High-fidelity mesh generation with 3d native generation and interactive geometry refiner.arXiv preprint arXiv:2405.14979, 2024.
+Li et al. (2025a)
+Yangguang Li, Zi-Xin Zou, Zexiang Liu, Dehu Wang, Yuan Liang, Zhipeng Yu, Xingchao Liu, Yuan-Chen Guo, Ding Liang, Wanli Ouyang, et al.Triposg: High-fidelity 3d shape synthesis using large-scale rectified flow models.arXiv preprint arXiv:2502.06608, 2025a.
+Li et al. (2025b)
+Zhihao Li, Yufei Wang, Heliang Zheng, Yihao Luo, and Bihan Wen.Sparc3d: Sparse representation and construction for high-resolution 3d shapes modeling.arXiv preprint arXiv:2505.14521, 2025b.
+Lin & Mu (2024)
+Chenguo Lin and Yadong Mu.Instructscene: Instruction-driven 3d indoor scene synthesis with semantic graph prior.arXiv preprint arXiv:2402.04717, 2024.
+Lin et al. (2024)
+Chenguo Lin, Yuchen Lin, Panwang Pan, Xuanyang Zhang, and Yadong Mu.Instructlayout: Instruction-driven 2d and 3d layout synthesis with semantic graph prior.arXiv preprint arXiv:2407.07580, 2024.
+Lin et al. (2025)
+Yuchen Lin, Chenguo Lin, Panwang Pan, Honglei Yan, Yiqiang Feng, Yadong Mu, and Katerina Fragkiadaki.Partcrafter: Structured 3d mesh generation via compositional latent diffusion transformers.arXiv preprint arXiv:2506.05573, 2025.
+Liu et al. (2024a)
+Aixin Liu, Bei Feng, Bing Xue, Bingxuan Wang, Bochao Wu, Chengda Lu, Chenggang Zhao, Chengqi Deng, Chenyu Zhang, Chong Ruan, et al.Deepseek-v3 technical report.arXiv preprint arXiv:2412.19437, 2024a.
+Liu et al. (2024b)
+Anran Liu, Cheng Lin, Yuan Liu, Xiaoxiao Long, Zhiyang Dou, Hao-Xiang Guo, Ping Luo, and Wenping Wang.Part123: part-aware 3d reconstruction from a single-view image.In ACM SIGGRAPH 2024 Conference Papers, 2024b.
+Liu et al. (2022)
+Xingchao Liu, Chengyue Gong, and Qiang Liu.Flow straight and fast: Learning to generate and transfer data with rectified flow.arXiv preprint arXiv:2209.03003, 2022.
+Liu et al. (2023)
+Yuan Liu, Cheng Lin, Zijiao Zeng, Xiaoxiao Long, Lingjie Liu, Taku Komura, and Wenping Wang.Syncdreamer: Generating multiview-consistent images from a single-view image.arXiv preprint arXiv:2309.03453, 2023.
+Lorensen & Cline (1998)
+William E Lorensen and Harvey E Cline.Marching cubes: A high resolution 3d surface construction algorithm.In Seminal graphics: pioneering efforts that shaped the field, pp. 347–353. 1998.
+Meng et al. (2025)
+Yanxu Meng, Haoning Wu, Ya Zhang, and Weidi Xie.Scenegen: Single-image 3d scene generation in one feedforward pass.arXiv preprint arXiv:2508.15769, 2025.
+Ni et al. (2025)
+Junfeng Ni, Yu Liu, Ruijie Lu, Zirui Zhou, Song-Chun Zhu, Yixin Chen, and Siyuan Huang.Decompositional neural scene reconstruction with generative diffusion prior.In Proceedings of the Computer Vision and Pattern Recognition Conference, pp. 6022–6033, 2025.
+Peebles & Xie (2023)
+William Peebles and Saining Xie.Scalable diffusion models with transformers.In Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV), 2023.
+Shazeer et al. (2017)
+Noam Shazeer, Azalia Mirhoseini, Krzysztof Maziarz, Andy Davis, Quoc Le, Geoffrey Hinton, and Jeff Dean.Outrageously large neural networks: The sparsely-gated mixture-of-experts layer.arXiv preprint arXiv:1701.06538, 2017.
+Tang et al. (2024)
+Jiaxiang Tang, Zhaoxi Chen, Xiaokang Chen, Tengfei Wang, Gang Zeng, and Ziwei Liu.Lgm: Large multi-view gaussian model for high-resolution 3d content creation.In European Conference on Computer Vision (ECCV), 2024.
+Tang et al. (2025)
+Jiaxiang Tang, Ruijie Lu, Zhaoshuo Li, Zekun Hao, Xuan Li, Fangyin Wei, Shuran Song, Gang Zeng, Ming-Yu Liu, and Tsung-Yi Lin.Efficient part-level 3d object generation via dual volume packing.arXiv preprint arXiv:2506.09980, 2025.
+Tencent (2025)
+HunyuanWorld Team Tencent.Hunyuanworld 1.0: Generating immersive, explorable, and interactive 3d worlds from words or pixels, 2025.
+Wang et al. (2024a)
+Lean Wang, Huazuo Gao, Chenggang Zhao, Xu Sun, and Damai Dai.Auxiliary-loss-free load balancing strategy for mixture-of-experts.arXiv preprint arXiv:2408.15664, 2024a.
+Wang et al. (2023)
+Tengfei Wang, Bo Zhang, Ting Zhang, Shuyang Gu, Jianmin Bao, Tadas Baltrusaitis, Jingjing Shen, Dong Chen, Fang Wen, Qifeng Chen, et al.Rodin: A generative model for sculpting 3d digital avatars using diffusion.In Proceedings of the IEEE/CVF conference on computer vision and pattern recognition (CVPR), 2023.
+Wang et al. (2024b)
+Zhenwei Wang, Tengfei Wang, Zexin He, Gerhard Hancke, Ziwei Liu, and Rynson WH Lau.Phidias: A generative model for creating 3d content from text, image, and 3d conditions with reference-augmented diffusion.arXiv preprint arXiv:2409.11406, 2024b.
+Wu et al. (2024)
+Shuang Wu, Youtian Lin, Feihu Zhang, Yifei Zeng, Jingxi Xu, Philip Torr, Xun Cao, and Yao Yao.Direct3d: Scalable image-to-3d generation via 3d latent diffusion transformer.In Advances in Neural Information Processing Systems (NeurIPS), 2024.
+Wu et al. (2025)
+Shuang Wu, Youtian Lin, Feihu Zhang, Yifei Zeng, Yikang Yang, Yajie Bao, Jiachen Qian, Siyu Zhu, Xun Cao, Philip Torr, et al.Direct3d-s2: Gigascale 3d generation made easy with spatial sparse attention.arXiv preprint arXiv:2505.17412, 2025.
+Xiang et al. (2024)
+Jianfeng Xiang, Zelong Lv, Sicheng Xu, Yu Deng, Ruicheng Wang, Bowen Zhang, Dong Chen, Xin Tong, and Jiaolong Yang.Structured 3d latents for scalable and versatile 3d generation.arXiv preprint arXiv:2412.01506, 2024.
+Yan et al. (2025)
+Xinhao Yan, Jiachen Xu, Yang Li, Changfeng Ma, Yunhan Yang, Chunshi Wang, Zibo Zhao, Zeqiang Lai, Yunfei Zhao, Zhuo Chen, et al.X-part: high fidelity and structure coherent shape decomposition.arXiv preprint arXiv:2509.08643, 2025.
+Yang et al. (2024)
+Yunhan Yang, Yukun Huang, Yuan-Chen Guo, Liangjun Lu, Xiaoyang Wu, Edmund Y Lam, Yan-Pei Cao, and Xihui Liu.Sampart3d: Segment any part in 3d objects.arXiv preprint arXiv:2411.07184, 2024.
+Yang et al. (2025)
+Yunhan Yang, Yuan-Chen Guo, Yukun Huang, Zi-Xin Zou, Zhipeng Yu, Yangguang Li, Yan-Pei Cao, and Xihui Liu.Holopart: Generative 3d part amodal segmentation.arXiv preprint arXiv:2504.07943, 2025.
+Yao et al. (2025)
+Kaixin Yao, Longwen Zhang, Xinhao Yan, Yan Zeng, Qixuan Zhang, Lan Xu, Wei Yang, Jiayuan Gu, and Jingyi Yu.Cast: Component-aligned 3d scene reconstruction from an rgb image.ACM Transactions on Graphics (TOG), 44(4):1–19, 2025.
+Ye et al. (2025)
+Chongjie Ye, Yushuang Wu, Ziteng Lu, Jiahao Chang, Xiaoyang Guo, Jiaqing Zhou, Hao Zhao, and Xiaoguang Han.Hi3dgen: High-fidelity 3d geometry generation from images via normal bridging.arXiv preprint arXiv:2503.22236, 2025.
+Yu et al. (2024)
+Hong-Xing Yu, Haoyi Duan, Junhwa Hur, Kyle Sargent, Michael Rubinstein, William T. Freeman, Forrester Cole, Deqing Sun, Noah Snavely, Jiajun Wu, and Charles Herrmann.Wonderjourney: Going from anywhere to everywhere.In CVPR, 2024.
+Zhang et al. (2023)
+Biao Zhang, Jiapeng Tang, Matthias Niessner, and Peter Wonka.3dshape2vecset: A 3d shape representation for neural fields and generative diffusion models.ACM Transactions On Graphics (TOG), 2023.
+Zhang et al. (2024)
+Longwen Zhang, Ziyu Wang, Qixuan Zhang, Qiwei Qiu, Anqi Pang, Haoran Jiang, Wei Yang, Lan Xu, and Jingyi Yu.Clay: A controllable large-scale generative model for creating high-quality 3d assets.ACM Transactions on Graphics (TOG), 2024.
+Zhao et al. (2025)
+Zibo Zhao, Zeqiang Lai, Qingxiang Lin, Yunfei Zhao, Haolin Liu, Shuhui Yang, Yifei Feng, Mingxin Yang, Sheng Zhang, Xianghui Yang, et al.Hunyuan3d 2.0: Scaling diffusion models for high resolution textured 3d assets generation.arXiv preprint arXiv:2501.12202, 2025.
+Zhou et al. (2024)
+Junsheng Zhou, Yu-Shen Liu, and Zhizhong Han.Zero-shot scene reconstruction from single images with deep prior assembly.Advances in Neural Information Processing Systems, 37:39104–39127, 2024.
+Appendix AAppendix
+A.1LLM Usage Statement
+The authors declare that ChatGPT was used exclusively for grammar checking and stylistic refinement of the manuscript text. All scientific content—including the conception of research ideas, experimental design, data collection, data analysis, and formulation of conclusions—was entirely the original work of the authors. The language model was not utilized for generating scientific hypotheses, conducting experiments, interpreting findings, or drawing conclusions.
+
+A.2Implementation Details
+Dataset Curation.
+For part-composed object generation, we train our model on the dataset blended from public and professionally sources, leading to nearly 2 million watertight meshes with part-level annotations. We utilize the objects with up to 32 parts and render image from random views for training. As for object-composed scenes generation, we adapt the object model to 3D-FRONT (Fu et al., 2021) dataset for up to 32 instances in each scene. When many instances exist in a room, it is hard to capture all the objects in a simple perspective view. Therefore, for each scene, we append randomly textured floor and wall to it and render four isometric view images that clearly display all objects in the room. We mix the processed 3D-Front data in MIDI (Huang et al., 2025) with our newly rendered isometric image to train our scene model.
+
+Training.
+To train our object model, we firstly pretrain it on our object dataset by setting the length of vecset latents as 512 with a learning rate of 1e-4 for 40K steps, then we finetune the model with vecset length as 1024 for another 10K steps, under learning rate 4e-5. The training is carried on 32 H20 GPUS with 32 parts in each, leading to a total batch size of 1024. Then we adapt the object model to scene generation task by finetuning it on the scene dataset for another 10K steps with learning rate 4e-5 on 8 H20 GPUs. During scene task training, we use both the scene image and instance masks as condition, which are concatenated along channel dimension. Therefore, following (Huang et al., 2025), we modify the input channel of image encoder to 7, and finetune it using LoRA (Hu et al., 2022) along with DiT. During all training procedure, we randomly drop the image condition with probability 0.1 for CFG (Ho & Salimans, 2021). We utilize AdamW as our optimizer, and the training precision is
+𝙱𝙵𝚕𝚘𝚊𝚝𝟷𝟼
+.
+
+A.3Runtime Analysis
+Table 4:Runtime analysis of MoCA and PartCrafter (Lin et al., 2025) under different number of parts (unit: ms). We report the breakdown runtime of local attention, routing procedure (MoCA only), and global attention respectively, along with the total runtime of a single forward of the model.
+Number of Parts    Method    Local Attention    Routing    Global Attention    Total
+N=4    MoCA    6.9    1.7    7.5    180
+PartCrafter    6.0    /    7.8    146
+N=8    MoCA    12    4.2    14    327
+PartCrafter    12    /    18    320
+N=16    MoCA    25    12    31    689
+PartCrafter    25    /    49    747
+N=32    MoCA    47    36    79    1894
+PartCrafter    48    /    142    2018
+We conduct a runtime analysis of our method in comparison with PartCrafter (Lin et al., 2025), the most closely related baseline. Specifically, we report the inference-time breakdown of local attention, the routing procedure (MoCA only), and global attention, as well as the total runtime of a single forward pass. All experiments are performed on a single H20 GPU, with each part represented by 1024 tokens. The results are summarized in Table 4.
+
+Under a large number of parts (N = 32), the global attention calculation of our model is significantly faster than that of PartCrafter (approximately half the runtime). However, because our routing procedure involves extensive sorting and indexing operations implemented purely in PyTorch, it currently introduces a substantial runtime overhead. We plan to further optimize this component to improve overall performance.
+
+A.4Additional Qualitative Results
+In Figure 10, we provide a bunch of qualitative results of our model on both part-level object generation and instance-level complex scene generation.
+
+Refer to caption
+Figure 10: Additional qualitative results of our method.
